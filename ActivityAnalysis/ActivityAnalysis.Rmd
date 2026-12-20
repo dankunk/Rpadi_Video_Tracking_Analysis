@@ -515,3 +515,167 @@ icc_results = icc(mod_new, by_group = TRUE)
 print(icc_results)
 ```
 
+adding a line graph for a presentation?
+```{r}
+
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(purrr)
+
+# ---- 1. EMMs from full_mod3 (response scale, back-transformed 95% CI) ----
+emm_line = as.data.frame(summary(emm_by_day))
+# glmmTMB gives asymptotic CIs; handle either naming convention
+names(emm_line)[names(emm_line) %in% c("asymp.LCL", "lower.CL")] = "lower"
+names(emm_line)[names(emm_line) %in% c("asymp.UCL", "upper.CL")] = "upper"
+
+dodge = 0.18  # small horizontal offset so LD/DD error bars don't overlap
+
+emm_line = emm_line %>%
+  mutate(
+    treatment = factor(treatment, levels = c("LD-diet", "DD-diet")),
+    day_idx   = as.integer(as.character(day_factor)),
+    # sequential x: Day1-day = 1, Day1-night = 2, Day2-day = 3, ...
+    x_base    = day_idx * 2 + if_else(phase_label == "Night", 2, 1),
+    x         = x_base + if_else(treatment == "LD-diet", -dodge, dodge)
+  ) %>%
+  arrange(treatment, x_base)
+
+n_days = n_distinct(emm_line$day_idx)
+y_max  = max(emm_line$upper, na.rm = TRUE)
+pad    = y_max * 0.05
+tip    = y_max * 0.015
+
+# p-value lookup from the per-day Tukey table
+get_p = function(day_lvl, type) {
+  row = pw_df %>% filter(as.character(day_factor) == day_lvl, comparison_type == type)
+  if (nrow(row) == 0) NA_real_ else row$p.value[1]
+}
+
+# ---- 1b. Raw per-animal rates, positioned like the EMMs ----
+raw_pts = daily_dist_4d %>%
+  mutate(
+    treatment = factor(treatment, levels = c("LD-diet", "DD-diet")),
+    day_idx   = as.integer(as.character(day_factor)),
+    x_base    = day_idx * 2 + if_else(phase_label == "Night", 2, 1),
+    x         = x_base + if_else(treatment == "LD-diet", -dodge, dodge)
+  )
+
+# ---- 2. LD vs DD brackets (one per phase per day, above the higher CI) ----
+ld_dd_brackets = emm_line %>%
+  group_by(day_factor, phase_label, x_base) %>%
+  summarise(y_position = max(upper) + pad, .groups = "drop") %>%
+  mutate(
+    xmin = x_base - dodge,
+    xmax = x_base + dodge,
+    p_val = map2_dbl(as.character(day_factor), phase_label,
+                     ~ get_p(.x, paste0(.y, ": LD vs DD"))),
+    annotation = p_to_stars(p_val)
+  ) %>%
+  filter(annotation != "ns")
+
+ld_dd_paths = ld_dd_brackets %>%
+  mutate(bracket_id = row_number()) %>%
+  select(bracket_id, xmin, xmax, y_position) %>%
+  pmap_dfr(function(bracket_id, xmin, xmax, y_position) {
+    tibble(bracket_id,
+           x = c(xmin, xmin, xmax, xmax),
+           y = c(y_position - tip, y_position, y_position, y_position - tip))
+  })
+
+# ---- 3. Day vs Night brackets (one per treatment per day, colored by treatment) ----
+dn_brackets = emm_line %>%
+  group_by(day_factor, day_idx) %>%
+  summarise(top = max(upper) + pad, .groups = "drop") %>%
+  crossing(treatment = factor(c("LD-diet", "DD-diet"), levels = c("LD-diet", "DD-diet"))) %>%
+  mutate(
+    trt_offset = if_else(treatment == "LD-diet", -dodge, dodge),
+    xmin = day_idx * 2 + 1 + trt_offset,   # this treatment's day point
+    xmax = day_idx * 2 + 2 + trt_offset,   # this treatment's night point
+    y_position = top + if_else(treatment == "LD-diet", 0.10, 0.19) * y_max,
+    p_val = map2_dbl(as.character(day_factor), treatment,
+                     ~ get_p(.x, paste0(ifelse(.y == "LD-diet", "LD", "DD"), ": Day vs Night"))),
+    annotation = p_to_stars(p_val)
+  ) %>%
+  filter(annotation != "ns")
+
+bracket_paths = dn_brackets %>%
+  mutate(bracket_id = row_number()) %>%
+  select(bracket_id, treatment, xmin, xmax, y_position) %>%
+  pmap_dfr(function(bracket_id, treatment, xmin, xmax, y_position) {
+    tibble(bracket_id, treatment,
+           x = c(xmin, xmin, xmax, xmax),
+           y = c(y_position - tip, y_position, y_position, y_position - tip))
+  })
+
+# ---- 4. Night / subjective-night shading ----
+night_rects = tibble(x_mid = seq(2, by = 2, length.out = n_days)) %>%
+  mutate(xmin = x_mid - 0.5, xmax = x_mid + 0.5)
+
+trt_labels = c("LD-diet" = "LD", "DD-diet" = "DD")
+trt_breaks = c("LD-diet", "DD-diet")
+
+# ---- 5. Plot ----
+line_plot = ggplot(emm_line, aes(x = x, y = response, color = treatment, fill = treatment)) +
+  geom_rect(data = night_rects,
+            aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf),
+            inherit.aes = FALSE, fill = "grey88") +
+  geom_point(data = raw_pts,
+            aes(x = x, y = dist_per_hour, shape = treatment, fill = treatment, color = 'black'),
+            inherit.aes = FALSE,
+            position = position_jitter(width = 0.04, height = 0, seed = 1),
+            size = 1.3, alpha = 0.10, stroke = 1, show.legend = FALSE) +
+  geom_line(aes(group = treatment), linewidth = 0.8) +
+  geom_errorbar(aes(ymin = lower, ymax = upper), width = 0.12, linewidth = 0.5) +
+  geom_point(aes(shape = treatment), size = 2.8, color = "black", stroke = 0.4) +
+  scale_color_manual(values = palette_dict, breaks = trt_breaks, labels = trt_labels) +
+  scale_fill_manual(values = palette_dict,  breaks = trt_breaks, labels = trt_labels) +
+  scale_shape_manual(values = c("LD-diet" = 21, "DD-diet" = 24),
+                     breaks = trt_breaks, labels = trt_labels) +
+  scale_x_continuous(
+    breaks = seq(1.5, by = 2, length.out = n_days),
+    labels = paste("Day", seq_len(n_days)),
+    expand = expansion(add = 0.1)
+  ) +
+  scale_y_continuous(expand = expansion(mult = c(0.02, 0.08))) +
+  expand_limits(y = 0) +
+  labs(x = NULL, y = "Distance Travelled (cm / hour)",
+       color = NULL, fill = NULL, shape = NULL) +
+  theme_classic(base_size = 13) +
+  theme(
+    legend.position = "top",
+    axis.text = element_text(color = "black"),
+    axis.line = element_line(color = "black"),
+    axis.ticks.x = element_blank()
+  )
+
+# LD vs DD brackets (black)
+if (nrow(ld_dd_brackets) > 0) {
+  line_plot = line_plot +
+    geom_path(data = ld_dd_paths,
+              aes(x = x, y = y, group = bracket_id),
+              inherit.aes = FALSE, color = "black", linejoin = "mitre") +
+    geom_text(data = ld_dd_brackets,
+              aes(x = (xmin + xmax) / 2, y = y_position, label = annotation),
+              inherit.aes = FALSE, vjust = 0, nudge_y = tip * 0.2,
+              size = 5, color = "black")
+}
+
+# Day vs Night brackets (treatment-colored)
+if (nrow(dn_brackets) > 0) {
+  line_plot = line_plot +
+    geom_path(data = bracket_paths,
+              aes(x = x, y = y, group = bracket_id, color = treatment),
+              inherit.aes = FALSE, linejoin = "mitre", show.legend = FALSE) +
+    geom_text(data = dn_brackets,
+              aes(x = (xmin + xmax) / 2, y = y_position, label = annotation, color = treatment),
+              inherit.aes = FALSE, vjust = 0, nudge_y = tip * 0.2, size = 5,
+              show.legend = FALSE)
+}
+
+print(line_plot)
+ggsave(file.path(out_dir, "distance_rate_glmmTMB_byDay_line_pubReady.svg"),
+       plot = line_plot, width = 7, height = 4)
+
+```
+
